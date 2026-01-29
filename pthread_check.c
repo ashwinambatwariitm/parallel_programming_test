@@ -1,0 +1,76 @@
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+#if 0
+#define NUM_THREADS     5
+
+void *PrintHello(void *threadid)
+{
+   long tid;
+   tid = (long)threadid;
+   printf("Hello World! It's me, thread #%ld!\n", tid);
+   pthread_exit(NULL);
+}
+
+int main (int argc, char *argv[])
+{
+   pthread_t threads[NUM_THREADS];
+   int rc;
+   long t;
+   for(t = 0; t < NUM_THREADS; t++) {
+      printf("In main: creating thread %ld\n", t);
+      rc = pthread_create(&threads[t], NULL, PrintHello, (void *)t);
+      if (rc) {
+         printf("ERROR; return code from pthread_create() is %d\n", rc);
+         exit(-1);
+      }
+   }
+
+   /* Last thing that main() should do */
+   pthread_exit(NULL);
+}
+#endif
+
+#if 0 // Join and terminate the thread
+void* foo(void* arg) {
+    printf("Thread is running.\n");
+    
+    // Explicity terminate thread
+    pthread_exit(NULL);
+    
+    printf("This will not be executed.\n");
+    return NULL;
+}
+
+int main() {
+    pthread_t thread;
+    pthread_create(&thread, NULL, foo, NULL);
+
+    // Wait for created thread to finish
+    pthread_join(thread, NULL);
+
+    return 0;
+}
+#endif
+
+#if 1
+
+void *foo(void *arg) {
+   // Get the current thread ID
+   pthread_t thisThread = pthread_self();
+   printf("Current thread ID: %lu\n", (unsigned long)thisThread);
+   return NULL;
+}
+
+int main() {
+
+   pthread_t thread;
+   int rc = pthread_create(&thread, NULL, foo, NULL);
+   pthread_join(thread, NULL);
+   
+   return 0;
+}
+#endif
+
+
