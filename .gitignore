@@ -1,0 +1,55 @@
+# Compiled binaries
+road_anomaly_detector
+road_anomaly_pi
+road_anomaly_pthread
+camera
+video_player
+video_player_llm
+video_reader
+
+# Output files
+output_detections.mp4
+*.mp4
+*.avi
+*.mkv
+
+# Model files (too large for git)
+*.onnx
+*.pt
+*.pth
+*.weights
+
+# Video input files
+*.mp4
+*.avi
+*.mov
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+
+# Output logs
+output_logs/
+*.log
+
+# IDE/Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Performance reports (optional - can include if you want)
+# performance_report.txt
