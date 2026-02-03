@@ -29,6 +29,12 @@ public:
 
     void push(const cv::Mat& frame) {
         pthread_mutex_lock(&mutex);
+        // Optional: limit queue size to prevent memory issues
+        while (queue.size() >= 10 && !finished) {
+            pthread_mutex_unlock(&mutex);
+            usleep(1000); // Wait 1ms
+            pthread_mutex_lock(&mutex);
+        }
         queue.push(frame);
         pthread_cond_signal(&cond); // Signal consumer
         pthread_mutex_unlock(&mutex);
@@ -57,19 +63,30 @@ public:
         pthread_cond_broadcast(&cond); // Wake up all waiting threads
         pthread_mutex_unlock(&mutex);
     }
+
+    // Add function to check size (useful for debugging/limiting)
+    size_t size() {
+        pthread_mutex_lock(&mutex);
+        size_t s = queue.size();
+        pthread_mutex_unlock(&mutex);
+        return s;
+    }
 };
 
 // Global queues for pipeline
 FrameQueue q_capture_to_preprocess;
 FrameQueue q_preprocess_to_process;
 FrameQueue q_process_to_display;
+FrameQueue q_buffer_pool; // New: Pool of reusable empty frames
 
 // Global video source
 cv::VideoCapture cap;
 int frameCount = 0;
 bool quit_requested = false;
+int POOL_SIZE = 10; // Number of buffers in the pool
 
-// Profiling variables
+// Profiling variables (now protected by mutex)
+pthread_mutex_t profiling_mutex = PTHREAD_MUTEX_INITIALIZER;
 double totalCaptureTime = 0;
 double totalPreprocessTime = 0;
 double totalProcessTime = 0;
@@ -110,17 +127,39 @@ void drawboundingbox(cv::Mat& image) {
 void* capture_thread(void* arg) {
     std::cout << "Capture thread started." << std::endl;
     cv::Mat frame;
+    cv::Mat buffer;
+    
     while (!quit_requested) {
+        // 1. Get a buffer from the pool (wait if empty)
+        // Note: For simplicity, we loop until we get one. In prod, use condition variable.
+        // We use the existing pop logic which waits if empty unless finished.
+        // But since pool isn't 'finished', we might need to handle empty case if pool isn't initialized??
+        // Actually, we initialized pool in main, so it should be fine.
+        
+        if (!q_buffer_pool.pop(buffer)) {
+             // Should not happen unless setFinished is called on pool, 
+             // but if we are faster than display returning frames, we might wait here.
+             // This acts as flow control!
+             if(quit_requested) break;
+             continue;
+        }
+
         auto start = std::chrono::high_resolution_clock::now();
-        cap >> frame;
+        // 2. Read directly into this buffer
+        cap >> buffer; 
         auto end = std::chrono::high_resolution_clock::now();
         
-        if (frame.empty()) {
+        if (buffer.empty()) {
             std::cout << "Capture thread: End of video" << std::endl;
+            // Return empty buffer or just quit? Let's just break.
             break;
         }
+        pthread_mutex_lock(&profiling_mutex);
         totalCaptureTime += std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
-        q_capture_to_preprocess.push(frame.clone()); // Push independent copy
+        pthread_mutex_unlock(&profiling_mutex);
+        
+        // 3. Push the filled buffer to next stage
+        q_capture_to_preprocess.push(buffer); 
     }
     q_capture_to_preprocess.setFinished();
     return NULL;
@@ -129,16 +168,23 @@ void* capture_thread(void* arg) {
 // Thread 2: Run preprocess
 void* preprocess_thread(void* arg) {
     std::cout << "Preprocess thread started." << std::endl;
-    cv::Mat frame, output;
+    cv::Mat frame;
     while (q_capture_to_preprocess.pop(frame)) {
         if (quit_requested) break;
         
+        cv::Mat output;
         auto start = std::chrono::high_resolution_clock::now();
         preprocess(frame, output);
         auto end = std::chrono::high_resolution_clock::now();
         
+        pthread_mutex_lock(&profiling_mutex);
         totalPreprocessTime += std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
-        q_preprocess_to_process.push(output.clone());
+        pthread_mutex_unlock(&profiling_mutex);
+        q_preprocess_to_process.push(output);
+        
+        // IMPORTANT: Because preprocess resizes (creates NEW image matrix 'output'),
+        // the original 'frame' buffer is no longer needed. We must return it to pool.
+        q_buffer_pool.push(frame);
     }
     q_preprocess_to_process.setFinished();
     return NULL;
@@ -147,10 +193,11 @@ void* preprocess_thread(void* arg) {
 // Thread 3: Run process (and draw bounding box)
 void* process_thread(void* arg) {
     std::cout << "Process thread started." << std::endl;
-    cv::Mat frame, output;
+    cv::Mat frame;
     while (q_preprocess_to_process.pop(frame)) {
         if (quit_requested) break;
         
+        cv::Mat output;
         auto startProcess = std::chrono::high_resolution_clock::now();
         process(frame, output);
         auto endProcess = std::chrono::high_resolution_clock::now();
@@ -159,10 +206,16 @@ void* process_thread(void* arg) {
         drawboundingbox(output);
         auto endDraw = std::chrono::high_resolution_clock::now();
         
+        pthread_mutex_lock(&profiling_mutex);
         totalProcessTime += std::chrono::duration_cast<std::chrono::microseconds>(endProcess - startProcess).count();
         totalDrawTime += std::chrono::duration_cast<std::chrono::microseconds>(endDraw - startDraw).count();
+        pthread_mutex_unlock(&profiling_mutex);
         
-        q_process_to_display.push(output.clone());
+        q_process_to_display.push(output);
+        // Note: 'frame' here came from preprocess (the resized one). 
+        // Since 'process' creates new 'output', 'frame' is done. 
+        // We can just let it go out of scope, OR if we had a pool for small images too, we'd return it.
+        // For now, only the LARGE (capture) frames are pooled.
     }
     q_process_to_display.setFinished();
     return NULL;
@@ -188,9 +241,11 @@ void* display_thread(void* arg) {
         auto start = std::chrono::high_resolution_clock::now();
         cv::imshow("Video Player", frame);
         auto end = std::chrono::high_resolution_clock::now();
+        pthread_mutex_lock(&profiling_mutex);
         totalDisplayTime += std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
+        pthread_mutex_unlock(&profiling_mutex);
         
-        char key = (char)cv::waitKey(30); // 30ms delay
+        char key = (char)cv::waitKey(1); // 1ms delay for responsiveness
         if (key == 'q' || key == 27) {
             quit_requested = true;
             // Wake up other threads so they can exit 
@@ -220,7 +275,15 @@ int main(int argc, char** argv) {
     
     pthread_t t1, t2, t3, t4;
 
-    // Create threads
+    // Initialize Buffer Pool BEFORE creating threads
+    // Allocate POOL_SIZE empty frames. 
+    // They will be sized/allocated upon first use by cap >> frame, 
+    // and then reused forever.
+    for (int i = 0; i < POOL_SIZE; i++) {
+        q_buffer_pool.push(cv::Mat()); 
+    }
+
+    // Create threads AFTER initializing buffer pool
     pthread_create(&t1, NULL, capture_thread, NULL);
     pthread_create(&t2, NULL, preprocess_thread, NULL);
     pthread_create(&t3, NULL, process_thread, NULL);

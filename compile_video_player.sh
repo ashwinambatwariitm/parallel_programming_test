@@ -1,9 +1,13 @@
 #!/bin/bash
 
 # Compile the video player program
-echo "Compiling video_player.cpp..."
 export PKG_CONFIG_PATH=/usr/lib/x86_64-linux-gnu/pkgconfig
-g++ video_player.cpp -o video_player `pkg-config --cflags opencv4` -lopencv_core -lopencv_imgproc -lopencv_highgui -lopencv_imgcodecs -lopencv_videoio
+
+echo "Compiling video_player.cpp..."
+g++ video_player.cpp -o video_player `pkg-config --cflags --libs opencv4`
+
+echo "Compiling video_player_llm.cpp..."
+g++ video_player_llm.cpp -o video_player_llm `pkg-config --cflags --libs opencv4`
 
 # Check if compilation was successful
 if [ $? -eq 0 ]; then

@@ -4,6 +4,12 @@
  * Thread 2: YOLOv8 ONNX Inference
  * Thread 3: Draw + Display
  *
+ * MEMORY ALIGNMENT OPTIMIZATION:
+ * - 64-byte alignment for ARM Cortex-A72 (Raspberry Pi 4) cache lines
+ * - Reduces cache misses and improves memory bandwidth
+ * - Prevents false sharing between pthread workers
+ * - Enables better SIMD/NEON operations on aligned data
+ *
  * Ubuntu 22.04 & Raspberry Pi 4 compatible
  */
 
@@ -26,6 +32,9 @@ static const int   INPUT_SIZE     = 416;  // Match your model training size
 static const float CONF_THRESHOLD = 0.35f; // Adjusted for better detection
 static const float NMS_THRESHOLD  = 0.40f;
 
+// Memory alignment for ARM/x86 cache lines (64 bytes)
+static const size_t CACHE_LINE_SIZE = 64;
+
 // ==========================================
 
 const std::vector<std::string> CLASS_NAMES = {
@@ -40,9 +49,49 @@ const std::vector<cv::Scalar> CLASS_COLORS = {
     {255,255,0}, {255,0,255}, {255,165,0}, {0,0,255}, {255,0,0}
 };
 
+// ================= ALIGNED ALLOCATOR =================
+
+template<typename T>
+class AlignedAllocator {
+public:
+    using value_type = T;
+    
+    AlignedAllocator() = default;
+    
+    template<typename U>
+    AlignedAllocator(const AlignedAllocator<U>&) {}
+    
+    T* allocate(size_t n) {
+        size_t bytes = n * sizeof(T);
+        void* ptr = nullptr;
+        
+        // Use posix_memalign for aligned allocation
+        if (posix_memalign(&ptr, CACHE_LINE_SIZE, bytes) != 0) {
+            throw std::bad_alloc();
+        }
+        
+        return static_cast<T*>(ptr);
+    }
+    
+    void deallocate(T* ptr, size_t) {
+        free(ptr);
+    }
+    
+    template<typename U>
+    bool operator==(const AlignedAllocator<U>&) const { return true; }
+    
+    template<typename U>
+    bool operator!=(const AlignedAllocator<U>&) const { return false; }
+};
+
+// Aligned vector type for better cache performance
+template<typename T>
+using AlignedVector = std::vector<T, AlignedAllocator<T>>;
+
 // ================= DATA STRUCTURES =================
 
-struct FramePacket {
+// Align FramePacket to cache line boundary to avoid false sharing between threads
+struct alignas(CACHE_LINE_SIZE) FramePacket {
     int frameId;
     cv::Mat frame;
 };
@@ -110,17 +159,19 @@ public:
 
 // ================= PREPROCESS =================
 
-std::vector<float> matToTensor(const cv::Mat& frame) {
+AlignedVector<float> matToTensor(const cv::Mat& frame) {
     cv::Mat resized, rgb, fimg;
     cv::resize(frame, resized, {INPUT_SIZE, INPUT_SIZE});
     cv::cvtColor(resized, rgb, cv::COLOR_BGR2RGB);
     rgb.convertTo(fimg, CV_32F, 1.0 / 255.0);
 
-    std::vector<float> tensor(INPUT_SIZE * INPUT_SIZE * 3);
+    // Use aligned vector for better cache performance
+    AlignedVector<float> tensor(INPUT_SIZE * INPUT_SIZE * 3);
     std::vector<cv::Mat> ch(3);
     cv::split(fimg, ch);
 
     int sz = INPUT_SIZE * INPUT_SIZE;
+    // Aligned memory allows better SIMD/cache line utilization
     for (int i = 0; i < 3; ++i)
         std::memcpy(tensor.data() + i * sz,
                     ch[i].data,
